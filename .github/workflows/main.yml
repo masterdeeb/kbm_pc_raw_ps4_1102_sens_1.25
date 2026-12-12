@@ -13,16 +13,45 @@ jobs:
 
       - name: Install OpenOrbis PS4 Toolchain & GoldHEN SDK
         run: |
-          sudo apt-get update && sudo apt-get install -y clang lld wget unzip
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y clang lld llvm make git curl tar unzip python3
           mkdir -p /tmp/ps4dev
-          wget -q https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.3/OpenOrbis-PS4-Toolchain-v0.5.3.tar.gz -O /tmp/oo.tar.gz
+
+          # Resolve latest OpenOrbis Linux .tar.gz release URL with verified v0.5.4 fallback
+          OO_URL=$(python3 -c '
+          import json, urllib.request
+          fallback = "https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.4/toolchain-llvm-18.tar.gz"
+          try:
+              req = urllib.request.Request(
+                  "https://api.github.com/repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/latest",
+                  headers={"User-Agent": "kbm-pc-raw-ci"}
+              )
+              data = json.loads(urllib.request.urlopen(req, timeout=15).read().decode())
+              assets = [a["browser_download_url"] for a in data.get("assets", []) if a.get("name", "").endswith(".tar.gz") and "llvm" in a.get("name", "")]
+              print(assets[0] if assets else fallback)
+          except Exception:
+              print(fallback)
+          ')
+
+          echo "Downloading OpenOrbis Toolchain from: $OO_URL"
+          curl -fSL --retry 3 "$OO_URL" -o /tmp/oo.tar.gz
           tar -xzf /tmp/oo.tar.gz -C /tmp/ps4dev
+
+          LINK_X=$(find /tmp/ps4dev -name "link.x" -print -quit)
+          if [ -z "$LINK_X" ]; then
+            echo "ERROR: OpenOrbis link.x not found after extraction"
+            exit 1
+          fi
+          TOOLCHAIN_DIR=$(dirname "$LINK_X")
+          chmod +x "$TOOLCHAIN_DIR/bin/linux/"* || true
+          echo "OO_PS4_TOOLCHAIN=$TOOLCHAIN_DIR" >> $GITHUB_ENV
+
           git clone --depth 1 https://github.com/GoldHEN/GoldHEN_Plugins_SDK.git /tmp/ps4dev/GoldHEN_SDK
+          echo "GOLDHEN_SDK_PATH=/tmp/ps4dev/GoldHEN_SDK" >> $GITHUB_ENV
+
+          OO_PS4_TOOLCHAIN="$TOOLCHAIN_DIR" make -C /tmp/ps4dev/GoldHEN_SDK install
 
       - name: Compile kbm_pc_raw.prx (FW 11.02)
-        env:
-          OO_PS4_TOOLCHAIN: /tmp/ps4dev/OpenOrbis/PS4Toolchain
-          GOLDHEN_SDK_PATH: /tmp/ps4dev/GoldHEN_SDK
         run: |
           make
 
@@ -30,8 +59,11 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: kbm_pc_raw_ps4_1102
+          if-no-files-found: error
           path: |
             kbm_pc_raw.prx
             config/kbm_pc_raw.ini
             config/kbm_ps4_override.ini
             config/plugins.ini
+            scripts/deploy_ps4_ftp.ps1
+            scripts/deploy_ps4_ftp.sh
