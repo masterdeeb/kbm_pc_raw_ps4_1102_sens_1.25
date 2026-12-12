@@ -1,0 +1,37 @@
+name: Build PS4 11.02 kbm_pc_raw.prx
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-prx:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install OpenOrbis PS4 Toolchain & GoldHEN SDK
+        run: |
+          sudo apt-get update && sudo apt-get install -y clang lld wget unzip
+          mkdir -p /tmp/ps4dev
+          wget -q https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.3/OpenOrbis-PS4-Toolchain-v0.5.3.tar.gz -O /tmp/oo.tar.gz
+          tar -xzf /tmp/oo.tar.gz -C /tmp/ps4dev
+          git clone --depth 1 https://github.com/GoldHEN/GoldHEN_Plugins_SDK.git /tmp/ps4dev/GoldHEN_SDK
+
+      - name: Compile kbm_pc_raw.prx (FW 11.02)
+        env:
+          OO_PS4_TOOLCHAIN: /tmp/ps4dev/OpenOrbis/PS4Toolchain
+          GOLDHEN_SDK_PATH: /tmp/ps4dev/GoldHEN_SDK
+        run: |
+          make
+
+      - name: Upload compiled kbm_pc_raw.prx
+        uses: actions/upload-artifact@v4
+        with:
+          name: kbm_pc_raw_ps4_1102
+          path: |
+            kbm_pc_raw.prx
+            config/kbm_pc_raw.ini
+            config/kbm_ps4_override.ini
+            config/plugins.ini
