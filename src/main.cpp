@@ -4,38 +4,47 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdarg.h>
 #include <string.h>
 #include <stdint.h>
+#include <Common.h>
 #include <orbis/libkernel.h>
-#include <orbis/Pad.h>
-#include <orbis/Mouse.h>
 #include <orbis/Sysmodule.h>
-#include <GoldHEN/Common.h>
-#include <GoldHEN/Detour.h>
+#include <orbis/Pad.h>
+#include <orbis/_types/keyboard.h>
 #include "pc_translator.h"
 
 #define INI_PATH "/data/GoldHEN/kbm_pc_raw.ini"
 #define KBM_PATH "/data/GoldHEN/kbm_ps4.ini"
+#define MOUSE_RIGHT_BTN 0x02
 
-// USB HID Keycodes for Ctrl + PageUp / PageDown
-#define HID_KEY_PAGE_UP    0x4B
-#define HID_KEY_PAGE_DOWN  0x4E
-#define HID_MOD_LEFT_CTRL  0x01
-#define HID_MOD_RIGHT_CTRL 0x10
-#define MOUSE_RIGHT_BTN    0x02
+// GoldHEN Plugin Metadata
+__attribute__((visibility("default"))) const char* g_pluginName = "kbm_pc_raw";
+__attribute__((visibility("default"))) const char* g_pluginDesc = "1:1 PC Mouse Override for kbm_ps4 (Ctrl+PgUp/PgDn)";
+__attribute__((visibility("default"))) const char* g_pluginAuth = "PS4 11.02 KBM PC Raw Studio";
+__attribute__((visibility("default"))) uint32_t g_pluginVersion = 0x00000100;
 
+// libSceMouse ABI data layout
 typedef struct {
     uint64_t timestamp;
-    uint32_t modifierKey;
-    uint8_t  keyCode[6];
-    uint8_t  reserved[2];
-} OrbisKeyboardData;
+    uint8_t  connected;
+    uint8_t  pad[3];
+    uint32_t buttons;
+    int32_t  xAxis;
+    int32_t  yAxis;
+    int32_t  wheel;
+    int32_t  tilt;
+    uint8_t  reserve[8];
+} RawMouseData;
 
-extern "C" {
-    int sceKeyboardInit(void);
-    int sceKeyboardOpen(int userId, int type, int index, void* param);
-    int sceKeyboardRead(int handle, OrbisKeyboardData* data, int num);
-}
+typedef int32_t (*scePadRead_t)(int32_t handle, OrbisPadData* data, int32_t count);
+typedef int32_t (*scePadReadState_t)(int32_t handle, OrbisPadData* data);
+typedef int32_t (*sceMouseInit_t)(void);
+typedef int32_t (*sceMouseOpen_t)(int32_t userId, int32_t type, int32_t index, void* param);
+typedef int32_t (*sceMouseRead_t)(int32_t handle, RawMouseData* data, int32_t count);
+typedef int32_t (*sceKeyboardInit_t)(void);
+typedef int32_t (*sceKeyboardOpen_t)(int32_t userId, int32_t type, int32_t index, void* param);
+typedef int32_t (*sceKeyboardReadState_t)(int32_t handle, OrbisKeyboardData* data);
 
 static PcMouseConfig g_cfg = {
     1.25f,   // sensitivity
@@ -53,17 +62,37 @@ static PcMouseConfig g_cfg = {
     1  // save_on_hotkey
 };
 
-static PcMouseState g_state = {0};
-static int g_mouse_handle = -1;
-static int g_kb_handle = -1;
+static PcMouseState g_state = {0.0f, 0.0f, 0.0f, 0.0f, 0};
+static int32_t g_mouse_handle = -1;
+static int32_t g_kb_handle = -1;
+static uint64_t g_last_hid_retry_us = 0;
 static int g_pgup_prev = 0;
 static int g_pgdn_prev = 0;
+static int g_pad_hooks_installed = 0;
 
 static Detour g_detour_pad_read;
 static Detour g_detour_pad_read_state;
 
-typedef int (*scePadRead_t)(int handle, OrbisPadData* data, int num);
-typedef int (*scePadReadState_t)(int handle, OrbisPadData* data);
+static sceMouseInit_t g_sceMouseInit = NULL;
+static sceMouseOpen_t g_sceMouseOpen = NULL;
+static sceMouseRead_t g_sceMouseRead = NULL;
+static sceKeyboardInit_t g_sceKeyboardInit = NULL;
+static sceKeyboardOpen_t g_sceKeyboardOpen = NULL;
+static sceKeyboardReadState_t g_sceKeyboardReadState = NULL;
+
+static void send_toast(const char* fmt, ...) {
+    OrbisNotificationRequest req;
+    memset(&req, 0, sizeof(req));
+    req.type = NotificationRequest;
+    req.targetId = -1;
+    req.useIconImageUri = 1;
+    snprintf(req.iconUri, sizeof(req.iconUri), "cxml://psnotification/tex_icon_system");
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(req.message, sizeof(req.message), fmt, args);
+    va_end(args);
+    sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
+}
 
 static void save_config_ini(void) {
     FILE* f = fopen(INI_PATH, "w");
@@ -110,44 +139,72 @@ static void load_config_ini(void) {
     fclose(f);
 }
 
-static void init_hid_devices(void) {
+static void init_hid_devices(uint64_t now_us) {
+    if (g_mouse_handle >= 0 && g_kb_handle >= 0) return;
+    if (g_last_hid_retry_us != 0 && (now_us - g_last_hid_retry_us) < 2000000ULL) return;
+    g_last_hid_retry_us = now_us;
+
     if (g_mouse_handle < 0) {
-        sceSysmoduleLoadModule(ORBIS_SYSMODULE_MOUSE);
-        sceMouseInit();
-        g_mouse_handle = sceMouseOpen(0xFF, 0, 0, NULL);
+        if (!g_sceMouseRead) {
+            sceSysmoduleLoadModule(ORBIS_SYSMODULE_MOUSE);
+            int mod = 0;
+            sys_dynlib_load_prx("libSceMouse.sprx", &mod);
+            if (mod > 0) {
+                sys_dynlib_dlsym(mod, "sceMouseInit", (void*)&g_sceMouseInit);
+                sys_dynlib_dlsym(mod, "sceMouseOpen", (void*)&g_sceMouseOpen);
+                sys_dynlib_dlsym(mod, "sceMouseRead", (void*)&g_sceMouseRead);
+            }
+        }
+        if (g_sceMouseInit && g_sceMouseOpen) {
+            g_sceMouseInit();
+            g_mouse_handle = g_sceMouseOpen(0xFF, 0, 0, NULL);
+        }
     }
+
     if (g_kb_handle < 0) {
-        sceSysmoduleLoadModule(0x00A1); // libSceKeyboard
-        sceKeyboardInit();
-        g_kb_handle = sceKeyboardOpen(0xFF, 0, 0, NULL);
+        if (!g_sceKeyboardReadState) {
+            sceSysmoduleLoadModule(ORBIS_SYSMODULE_KEYBOARD);
+            int mod = 0;
+            sys_dynlib_load_prx("libSceKeyboard.sprx", &mod);
+            if (mod > 0) {
+                sys_dynlib_dlsym(mod, "sceKeyboardInit", (void*)&g_sceKeyboardInit);
+                sys_dynlib_dlsym(mod, "sceKeyboardOpen", (void*)&g_sceKeyboardOpen);
+                sys_dynlib_dlsym(mod, "sceKeyboardReadState", (void*)&g_sceKeyboardReadState);
+            }
+        }
+        if (g_sceKeyboardInit && g_sceKeyboardOpen) {
+            g_sceKeyboardInit();
+            g_kb_handle = g_sceKeyboardOpen(0xFF, 0, 0, NULL);
+        }
     }
 }
 
 static void poll_sensitivity_hotkeys(void) {
-    if (g_kb_handle < 0) return;
+    if (g_kb_handle < 0 || !g_sceKeyboardReadState) return;
 
-    OrbisKeyboardData kb_data[4];
-    int count = sceKeyboardRead(g_kb_handle, kb_data, 4);
-    if (count <= 0) return;
+    OrbisKeyboardData kb_data;
+    memset(&kb_data, 0, sizeof(kb_data));
+    if (g_sceKeyboardReadState(g_kb_handle, &kb_data) < 0) return;
 
-    const OrbisKeyboardData* latest = &kb_data[count - 1];
-    int ctrl_held = (latest->modifierKey & (HID_MOD_LEFT_CTRL | HID_MOD_RIGHT_CTRL)) != 0;
+    int ctrl_held = (kb_data.mods & (ORBIS_KEYBOARD_MOD_LEFT_CTRL | ORBIS_KEYBOARD_MOD_RIGHT_CTRL)) != 0;
     int pgup_now = 0;
     int pgdn_now = 0;
+    int nkeys = kb_data.nkeys;
+    if (nkeys > 32) nkeys = 32;
 
-    for (int i = 0; i < 6; i++) {
-        if (latest->keyCode[i] == HID_KEY_PAGE_UP) pgup_now = 1;
-        if (latest->keyCode[i] == HID_KEY_PAGE_DOWN) pgdn_now = 1;
+    for (int i = 0; i < nkeys; i++) {
+        if (kb_data.keycodes[i] == ORBIS_KEYBOARD_KEY_PGUP) pgup_now = 1;
+        if (kb_data.keycodes[i] == ORBIS_KEYBOARD_KEY_PGDOWN) pgdn_now = 1;
     }
 
     if (ctrl_held && pgup_now && !g_pgup_prev) {
         g_cfg.sensitivity = pc_clampf(g_cfg.sensitivity + g_cfg.hotkey_step, 0.10f, 8.00f);
-        if (g_cfg.show_notify) Notify("PC Mouse Sens: %.2fx", g_cfg.sensitivity);
+        if (g_cfg.show_notify) send_toast("PC Mouse Sens: %.2fx", g_cfg.sensitivity);
         if (g_cfg.save_on_hotkey) save_config_ini();
     }
     if (ctrl_held && pgdn_now && !g_pgdn_prev) {
         g_cfg.sensitivity = pc_clampf(g_cfg.sensitivity - g_cfg.hotkey_step, 0.10f, 8.00f);
-        if (g_cfg.show_notify) Notify("PC Mouse Sens: %.2fx", g_cfg.sensitivity);
+        if (g_cfg.show_notify) send_toast("PC Mouse Sens: %.2fx", g_cfg.sensitivity);
         if (g_cfg.save_on_hotkey) save_config_ini();
     }
 
@@ -158,7 +215,8 @@ static void poll_sensitivity_hotkeys(void) {
 static void apply_pc_mouse_override(OrbisPadData* pads, int num_samples) {
     if (!pads || num_samples <= 0) return;
 
-    init_hid_devices();
+    uint64_t now_us = sceKernelGetProcessTime();
+    init_hid_devices(now_us);
     poll_sensitivity_hotkeys();
 
     if (g_cfg.override_kbm_ps4) {
@@ -169,15 +227,15 @@ static void apply_pc_mouse_override(OrbisPadData* pads, int num_samples) {
         }
     }
 
-    if (g_mouse_handle < 0) return;
+    if (g_mouse_handle < 0 || !g_sceMouseRead) return;
 
-    OrbisMouseData m_data[8];
-    int m_count = sceMouseRead(g_mouse_handle, m_data, 8);
+    RawMouseData m_data[8];
+    int32_t m_count = g_sceMouseRead(g_mouse_handle, m_data, 8);
     int32_t total_dx = 0;
     int32_t total_dy = 0;
     int is_ads = 0;
 
-    for (int i = 0; i < m_count; i++) {
+    for (int32_t i = 0; i < m_count; i++) {
         total_dx += m_data[i].xAxis;
         total_dy += m_data[i].yAxis;
         if (m_data[i].buttons & MOUSE_RIGHT_BTN) {
@@ -186,7 +244,6 @@ static void apply_pc_mouse_override(OrbisPadData* pads, int num_samples) {
     }
 
     uint8_t sx = 128, sy = 128;
-    uint64_t now_us = sceKernelGetProcessTime();
     pc_mouse_translate(total_dx, total_dy, is_ads, now_us, &g_cfg, &g_state, &sx, &sy);
 
     if (total_dx != 0 || total_dy != 0 || g_cfg.override_kbm_ps4) {
@@ -197,34 +254,69 @@ static void apply_pc_mouse_override(OrbisPadData* pads, int num_samples) {
     }
 }
 
-static int hook_scePadReadState(int handle, OrbisPadData* data) {
-    scePadReadState_t orig = (scePadReadState_t)g_detour_pad_read_state.GetStub();
-    int ret = orig(handle, data);
+static int32_t hook_scePadReadState(int32_t handle, OrbisPadData* data) {
+    int32_t ret = Detour_Stub(&g_detour_pad_read_state, scePadReadState_t, handle, data);
     if (ret == 0 && data != NULL) {
         apply_pc_mouse_override(data, 1);
     }
     return ret;
 }
 
-static int hook_scePadRead(int handle, OrbisPadData* data, int num) {
-    scePadRead_t orig = (scePadRead_t)g_detour_pad_read.GetStub();
-    int ret = orig(handle, data, num);
+static int32_t hook_scePadRead(int32_t handle, OrbisPadData* data, int32_t count) {
+    int32_t ret = Detour_Stub(&g_detour_pad_read, scePadRead_t, handle, data, count);
     if (ret > 0 && data != NULL) {
         apply_pc_mouse_override(data, ret);
     }
     return ret;
 }
 
-extern "C" int32_t module_start(size_t argc, const void* args) {
+extern "C" __attribute__((visibility("default"))) int32_t plugin_load(int32_t argc, const char* argv[]) {
+    (void)argc;
+    (void)argv;
     load_config_ini();
-    g_detour_pad_read.DetourFunction((uintptr_t)scePadRead, (void*)hook_scePadRead);
-    g_detour_pad_read_state.DetourFunction((uintptr_t)scePadReadState, (void*)hook_scePadReadState);
-    Notify("kbm_pc_raw (FW 11.02) | Sens: %.2fx", g_cfg.sensitivity);
+
+    int pad_mod = 0;
+    void* addr_pad_read = NULL;
+    void* addr_pad_read_state = NULL;
+    sys_dynlib_load_prx("libScePad.sprx", &pad_mod);
+
+    if (pad_mod > 0) {
+        sys_dynlib_dlsym(pad_mod, "scePadRead", &addr_pad_read);
+        sys_dynlib_dlsym(pad_mod, "scePadReadState", &addr_pad_read_state);
+    }
+
+    if (addr_pad_read) {
+        Detour_Construct(&g_detour_pad_read, DetourMode_x64);
+        Detour_DetourFunction(&g_detour_pad_read, (uint64_t)addr_pad_read, (void*)hook_scePadRead);
+        g_pad_hooks_installed |= 1;
+    }
+    if (addr_pad_read_state) {
+        Detour_Construct(&g_detour_pad_read_state, DetourMode_x64);
+        Detour_DetourFunction(&g_detour_pad_read_state, (uint64_t)addr_pad_read_state, (void*)hook_scePadReadState);
+        g_pad_hooks_installed |= 2;
+    }
+
+    send_toast("kbm_pc_raw (FW 11.02) | Sens: %.2fx", g_cfg.sensitivity);
     return 0;
 }
 
-extern "C" int32_t module_stop(size_t argc, const void* args) {
-    g_detour_pad_read.RestoreFunction();
-    g_detour_pad_read_state.RestoreFunction();
+extern "C" __attribute__((visibility("default"))) int32_t plugin_unload(int32_t argc, const char* argv[]) {
+    (void)argc;
+    (void)argv;
+    if (g_pad_hooks_installed & 1) Detour_Destroy(&g_detour_pad_read);
+    if (g_pad_hooks_installed & 2) Detour_Destroy(&g_detour_pad_read_state);
+    g_pad_hooks_installed = 0;
+    return 0;
+}
+
+extern "C" __attribute__((weak)) __attribute__((visibility("hidden"))) int32_t module_start(int64_t argc, const void* args) {
+    (void)argc;
+    (void)args;
+    return 0;
+}
+
+extern "C" __attribute__((weak)) __attribute__((visibility("hidden"))) int32_t module_stop(int64_t argc, const void* args) {
+    (void)argc;
+    (void)args;
     return 0;
 }
